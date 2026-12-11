@@ -1,0 +1,9 @@
+{
+  "name": "openbotagent",
+  "private": true,
+  "engines": { "node": ">=20.3" },
+  "scripts": {
+    "start": "node server/windows-controller.js",
+    "test": "node --test"
+  }
+}

@@ -107,13 +107,17 @@ export function addAgentPanel (request) {
       if (active !== state) return
       if (result.state === 'stopped') return stop(result.reason, false)
       if (result.state === 'decision') {
-        const action = { stop: '停车', forward: '直行', left: '左转', right: '右转' }[result.action]
-        actionLabel.textContent = action
-        detail.textContent = (result.executed ? '已执行' : state.live ? '保持停车' : '观察建议') + ' · ' + result.reason
+        const labels = { stop: '停车', forward: '直行', arc_left: '左弯', arc_right: '右弯' }
+        const sequence = result.actions.map(({ move, duration_ms }) => {
+          const label = labels[move]
+          return duration_ms ? label + ' ' + duration_ms + ' ms' : label
+        }).join(' → ')
+        actionLabel.textContent = result.executing ? '执行动作块' : state.live ? '保持停车' : '观察建议'
+        detail.textContent = sequence + ' · ' + result.reason
         overlay.style.display = 'flex'
-        status.textContent = '最新决策 · ' + action
+        status.textContent = '最新决策 · ' + sequence
+        state.next = performance.now() + (state.live ? Math.max(result.durationMs, 150) : 900)
       }
-      state.next = performance.now() + (state.live ? 450 : 900)
     } catch {
       if (active === state) stop('无法读取画面或连接控制器')
     } finally {
