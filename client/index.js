@@ -18,6 +18,7 @@ connection.start(message => {
     agent.stop('等待车载实时画面', false)
   }
   if (message.robotConnected === false) botMessageHandler.handle({ VIDEO_COMMAND: 'STOP' })
+  if (message.videoReconnect) botMessageHandler.reconnect(message.videoReconnect)
   if (message.status) botMessageHandler.handle(message.status)
 })
 

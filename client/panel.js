@@ -3,10 +3,14 @@ export function addAgentPanel (request) {
   const panel = document.createElement('section')
   panel.setAttribute('aria-label', 'OpenBot Agent')
   panel.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:5;background:white;color:#202124;padding:12px;border-radius:6px;max-width:min(400px,90vw);box-shadow:0 1px 8px #0003'
-  panel.innerHTML = '<strong>OpenBot Agent</strong> <button type="button" data-mode="preview">观察</button> <button type="button" data-mode="drive">试驾</button> <button type="button" data-mode="stop">停止</button><button type="button" data-mode="login" hidden>重试连接</button><div data-codex role="status">正在检查 Codex…</div><div data-agent role="status">观察模式只显示建议。</div>'
+  panel.innerHTML = '<strong>OpenBot Agent</strong> <button type="button" data-mode="preview">观察</button> <button type="button" data-mode="drive">试驾</button> <button type="button" data-mode="stop">停止</button><button type="button" data-mode="login" hidden>重试连接</button><label style="display:block"><input type="checkbox" data-reverse> 允许首轮决策短倒车</label><label style="display:block"><input type="checkbox" data-full-speed> 满速直行测试（仅架空车轮）</label><div data-codex role="status">正在检查 Codex…</div><div data-agent role="status">观察模式只显示建议。</div>'
   document.body.append(panel)
   const status = panel.querySelector('[data-agent]')
   const codex = panel.querySelector('[data-codex]')
+  const reverse = panel.querySelector('[data-reverse]')
+  const fullSpeed = panel.querySelector('[data-full-speed]')
+  const driveButton = panel.querySelector('[data-mode=drive]')
+  let confirmingDrive = false
   const reconnect = panel.querySelector('[data-mode=login]')
   const modeButtons = panel.querySelectorAll('[data-mode=preview], [data-mode=drive]')
   const overlay = document.createElement('div')
@@ -24,7 +28,7 @@ export function addAgentPanel (request) {
     codex.textContent = text
     reconnect.hidden = state !== 'error'
     for (const button of modeButtons) button.disabled = !online
-    if (!online && active) stop('Codex 已断开')
+    if (!online && (active || confirmingDrive)) stop('Codex 已断开')
   }
   for (const button of modeButtons) button.disabled = true
   const canvas = document.createElement('canvas')
@@ -51,13 +55,16 @@ export function addAgentPanel (request) {
       video.videoWidth > 0 && performance.now() - lastFrame < 450
   }
   function stop (reason = '已停止', notify = true) {
+    confirmingDrive = false
+    fullSpeed.disabled = false
+    driveButton.textContent = '试驾'
     const previous = active
     active = undefined
     status.textContent = reason
     overlay.style.display = 'none'
     if (previous && notify) request({ type: 'stop', id: previous.id }).catch(() => {})
   }
-  async function start (live) {
+  async function start (live, allowReverse = false, fullSpeedTest = false) {
     if (active || !online) return
     if (!fresh()) {
       status.textContent = '等待实时画面播放，并保持控制器在前台。'
@@ -66,9 +73,9 @@ export function addAgentPanel (request) {
     const state = { id: crypto.randomUUID(), live, ready: false, busy: false, last: -1, next: 0 }
     active = state
     try {
-      const result = await request({ type: 'start', live, id: state.id })
+      const result = await request({ type: 'start', live, allowReverse, fullSpeedTest, id: state.id })
       if (active !== state) return
-      if (result.state !== 'ready') return stop(result.reason, false)
+      if (result.state !== 'ready') return stop(result.reason || '车辆未就绪', false)
       state.ready = true
       status.textContent = live ? '试驾中 · 等待 Codex 决策' : '观察中 · 等待 Codex 决策'
     } catch {
@@ -81,8 +88,37 @@ export function addAgentPanel (request) {
     if (mode === 'login') request({ type: 'login' }).then(connectionStatus).catch(() => {
       codex.textContent = '电脑控制器连接失败'
     })
-    if (mode === 'preview') start(false)
-    if (mode === 'drive' && !active && window.confirm('确认已在平坦空旷区域监看车辆，并已检查手动停车？试驾会让车轮转动。')) start(true)
+    if (mode === 'preview' && !confirmingDrive) start(false)
+    if (mode === 'drive') {
+      if (active?.live) {
+        status.textContent = '正在试驾，点击停止可退出。'
+        return
+      }
+      if (!online || !fresh()) {
+        request({ type: 'diagnostic', event: online ? 'drive_blocked_video' : 'drive_blocked_codex' }).catch(() => {})
+        stop(online ? '试驾需要实时画面和前台窗口。' : '试驾需要先连接 Codex。')
+        return
+      }
+      if (!confirmingDrive) {
+        // The page remains focused while the operator confirms.
+        stop('请确认周围空旷、能随时停车，再点击「确认试驾」。若勾选倒车，也请确认车后方空旷。')
+        request({ type: 'diagnostic', event: 'drive_confirmation_shown' }).catch(() => {})
+        if (fullSpeed.checked) status.textContent = '请架空驱动轮，确认后将测试一次满速直行（250 ms）。'
+        confirmingDrive = true
+        fullSpeed.disabled = true
+        driveButton.textContent = '确认试驾'
+        return
+      }
+      const fullSpeedTest = fullSpeed.checked
+      const allowReverse = !fullSpeedTest && reverse.checked
+      confirmingDrive = false
+      fullSpeed.disabled = false
+      driveButton.textContent = '试驾'
+      reverse.checked = false
+      fullSpeed.checked = false
+      request({ type: 'diagnostic', event: 'drive_confirmation_accepted' }).catch(() => {})
+      start(true, allowReverse, fullSpeedTest)
+    }
   })
   setInterval(async () => {
     const state = active
@@ -98,6 +134,9 @@ export function addAgentPanel (request) {
     }
     if (state.busy || state.last === frameNumber || performance.now() < state.next) return
     state.busy = true
+    if (state.live) status.textContent = state.retrying
+      ? '车辆保持停车 · 正在用新画面重试 Codex（最多 4 秒）'
+      : '试驾中 · 正在等待 Codex 决策（最多 4 秒）'
     state.last = frameNumber
     try {
       canvas.width = Math.min(video.videoWidth, 512)
@@ -105,17 +144,28 @@ export function addAgentPanel (request) {
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
       const result = await request({ type: 'frame', id: state.id, image: canvas.toDataURL('image/jpeg', 0.67) })
       if (active !== state) return
-      if (result.state === 'stopped') return stop(result.reason, false)
+      if (result.state === 'stopped') return stop(result.reason || '试驾或观察已停止', false)
+      if (result.state === 'retry') {
+        state.retrying = true
+        overlay.style.display = 'none'
+        status.textContent = 'Codex 超时 · 车辆保持停车，等待新画面重试一次'
+      }
       if (result.state === 'decision') {
-        const labels = { stop: '停车', forward: '直行', arc_left: '左弯', arc_right: '右弯' }
-        const sequence = result.actions.map(({ move, duration_ms }) => {
-          const label = labels[move]
+        state.retrying = false
+        const labels = {
+          stop: '停车', forward: '直行', arc_left: '左弯', arc_right: '右弯',
+          turn_left: '原地左转', turn_right: '原地右转', reverse: '后退'
+        }
+        const sequence = result.actions.map(({ move, duration_ms, bend }) => {
+          const label = (bend === 'firm' ? '紧' : '') + labels[move]
           return duration_ms ? label + ' ' + duration_ms + ' ms' : label
         }).join(' → ')
         actionLabel.textContent = result.executing ? '执行动作块' : state.live ? '保持停车' : '观察建议'
         detail.textContent = sequence + ' · ' + result.reason
         overlay.style.display = 'flex'
-        status.textContent = '最新决策 · ' + sequence
+        status.textContent = state.live && !result.executing
+          ? '最新决策 · 停车 · ' + result.reason
+          : '最新决策 · ' + sequence
         state.next = performance.now() + (state.live ? Math.max(result.durationMs, 150) : 900)
       }
     } catch {

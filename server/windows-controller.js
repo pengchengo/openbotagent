@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url')
 const { Commands } = require('./commands')
 const RemoteKeyboard = require('./remote-keyboard')
 const advertise = require('./lan-discovery')
+const { directory: logDirectory, log } = require('./diagnostics')
 
 const webPort = 8081
 const robotPort = 19400
@@ -21,28 +22,45 @@ let keyboard
 let lastInput = 0
 let moving = false
 let videoMessages = []
+let phoneOffer
+let phoneOfferAnswered = false
 
 const agentRoot = path.resolve(__dirname, '..')
 let codex
 let codexStatus = { state: 'checking', text: '正在初始化 Codex…' }
 const agentLifetime = new AbortController()
 const agent = require('../driver.cjs')({
-  decide: (image, signal) => codex.decide(image, signal),
+  decide: (image, signal, allowReverse) => codex.decide(image, signal, allowReverse),
   connected: () => Boolean(robot?.writable && viewer),
-  drive: (l, r) => sendRobot(JSON.stringify({ driveCmd: { l, r } })),
+  drive: (l, r) => sendRobot(JSON.stringify({ driveCmd: { l, r } }), 'agent'),
+  log,
   stop: resetDrive
 })
 
-function sendRobot (message) {
-  if (robot?.writable) robot.write(message + '\n')
+function sendRobot (message, source) {
+  const wheels = source && JSON.parse(message).driveCmd
+  if (!robot?.writable) {
+    if (wheels && source !== 'stop') log('wheel_write_skipped', { source, ...wheels, reason: 'vehicle_disconnected' })
+    return
+  }
+  const packet = message + '\n'
+  if (!wheels) {
+    robot.write(packet)
+    return
+  }
+  robot.write(packet, error => {
+    log(error ? 'wheel_write_failed' : 'wheel_written', {
+      source, ...wheels, errorCode: error?.code
+    })
+  })
 }
 
 function resetDrive () {
-  sendRobot(stop)
+  sendRobot(stop, 'stop')
   moving = false
   keyboard = new RemoteKeyboard(new Commands(message => {
     moving = message.startsWith('{"driveCmd"') ? message !== stop : moving
-    sendRobot(message)
+    sendRobot(message, message.startsWith('{"driveCmd"') ? 'keyboard' : undefined)
   }).getCommandHandler())
 }
 
@@ -58,8 +76,11 @@ const receiver = net.createServer(socket => {
   robot = socket
   socket.setNoDelay(true)
   videoMessages = []
+  phoneOffer = undefined
+  phoneOfferAnswered = false
   resetDrive()
   publish({ robotConnected: true })
+  log('vehicle_connected')
   console.log('Robot connected from ' + socket.remoteAddress)
   const lines = readline.createInterface({ input: socket, crlfDelay: Infinity })
   lines.on('line', line => {
@@ -68,22 +89,40 @@ const receiver = net.createServer(socket => {
       const message = JSON.parse(line)
       const status = message.status
       if (!status || typeof status !== 'object') return
-      if (status.VIDEO_COMMAND) videoMessages = []
-      if (status.VIDEO_COMMAND === 'STOP') agent.cancel()
-      if (status.VIDEO_COMMAND === 'START' || status.WEB_RTC_EVENT) {
-        if (videoMessages.length < 100) videoMessages.push(message)
+      if (status.VIDEO_COMMAND === 'STOP') {
+        agent.cancel('video_stopped')
+        videoMessages = []
+        phoneOffer = undefined
+        phoneOfferAnswered = false
+      }
+      if (status.WEB_RTC_EVENT) {
+        const signal = typeof status.WEB_RTC_EVENT === 'string' ? JSON.parse(status.WEB_RTC_EVENT) : status.WEB_RTC_EVENT
+        if (signal.type === 'offer') {
+          phoneOffer = signal.sdp
+          phoneOfferAnswered = false
+          videoMessages = []
+        }
+        if (!phoneOfferAnswered && ['offer', 'candidate'].includes(signal.type) && videoMessages.length < 100) {
+          videoMessages.push(message)
+        }
       }
       publish(message)
     } catch (error) {
       console.warn('Invalid robot message:', error.message)
     }
   })
-  socket.on('error', error => console.warn('Robot TCP:', error.message))
+  socket.on('error', error => {
+    log('vehicle_socket_error', { code: error.code })
+    console.warn('Robot TCP:', error.message)
+  })
   socket.on('close', () => {
     robot = undefined
-    agent.cancel()
+    agent.cancel('vehicle_disconnected')
+    log('vehicle_disconnected')
     moving = false
     videoMessages = []
+    phoneOffer = undefined
+    phoneOfferAnswered = false
     publish({ robotConnected: false })
     console.log('Robot disconnected')
   })
@@ -103,7 +142,8 @@ const web = http.createServer(async (request, response) => {
     return
   }
   if (request.method === 'GET' && request.url === '/events') {
-    agent.cancel()
+    agent.cancel('browser_replaced')
+    log('browser_connected')
     const previous = viewer
     viewer = { id: randomUUID(), response }
     resetDrive()
@@ -111,11 +151,17 @@ const web = http.createServer(async (request, response) => {
     response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' })
     publish({ session: viewer.id, robotConnected: Boolean(robot), agentEnabled: true })
     publish({ codexStatus })
-    for (const message of videoMessages) publish(message)
+    if (phoneOfferAnswered && phoneOffer) {
+      log('video_reconnect_requested')
+      publish({ videoReconnect: phoneOffer })
+    } else {
+      for (const message of videoMessages) publish(message)
+    }
     response.on('close', () => {
       if (viewer?.response !== response) return
       viewer = undefined
-      agent.cancel()
+      agent.cancel('browser_disconnected')
+      log('browser_disconnected')
       resetDrive()
     })
     return
@@ -140,12 +186,21 @@ const web = http.createServer(async (request, response) => {
         return
       }
       if (message.agent) {
+        if (message.agent.type === 'diagnostic') {
+          const event = message.agent.event
+          if (['drive_confirmation_shown', 'drive_confirmation_accepted', 'drive_blocked_video', 'drive_blocked_codex'].includes(event)) {
+            log(event)
+          }
+          response.writeHead(200, { 'Content-Type': 'application/json' }).end('{}')
+          return
+        }
         if (message.agent.type === 'login') {
           if (codexStatus.state === 'error') codex?.retry()
           response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(codexStatus))
           return
         }
         if (message.agent.type === 'start' && codexStatus.state !== 'online') {
+          log('run_rejected', { reason: 'codex_offline' })
           response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
             state: 'stopped', reason: '请先完成 Codex 连接'
           }))
@@ -163,12 +218,14 @@ const web = http.createServer(async (request, response) => {
         }
         else if (key && ['keydown', 'keyup'].includes(key.type) && typeof key.key === 'string') {
           if (['w', 'a', 's', 'd', 'Escape'].includes(key.key)) {
-            if (agent.active()) agent.cancel()
+            if (agent.active()) agent.cancel('keyboard_takeover')
           }
           lastInput = Date.now()
           keyboard.processKey(key)
         } else if (message.webrtc_event || message.command === 'SWITCH_CAMERA') {
           if (message.command === 'SWITCH_CAMERA') agent.cancel()
+          if (message.webrtc_event?.type === 'answer' && phoneOffer) phoneOfferAnswered = true
+          if (message.webrtc_event?.type === 'offer') log('video_reconnect_offer_written')
           sendRobot(JSON.stringify(message))
         }
       }
@@ -221,6 +278,8 @@ for (const server of [web, receiver]) {
 }
 web.listen(webPort, webHost, async () => {
   console.log('OpenBot Controller: ' + origin)
+  console.log('Diagnostics: ' + logDirectory)
+  log('controller_started', { pid: process.pid })
   try {
     const { startCodex } = await import(pathToFileURL(path.join(agentRoot, 'codex.mjs')).href)
     if (agentLifetime.signal.aborted) return
@@ -229,6 +288,7 @@ web.listen(webPort, webHost, async () => {
       signal: agentLifetime.signal,
       update: status => {
         codexStatus = status
+        log('codex_status', { state: status.state })
         if (status.state !== 'online' && agent.active()) agent.cancel()
         publish({ codexStatus })
         console.log(status.text)

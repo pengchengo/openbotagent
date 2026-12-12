@@ -24,9 +24,13 @@ export function WebRTC (connection) {
         sendLocalCandidates()
         for (const candidate of candidates) await current.addIceCandidate(candidate)
         candidates = []
+      } else if (event.type === 'answer' && current.signalingState === 'have-local-offer') {
+        await current.setRemoteDescription({ type: 'answer', sdp: event.sdp })
+        for (const candidate of candidates) await current.addIceCandidate(candidate)
+        candidates = []
       } else if (event.type === 'candidate') {
         const candidate = { candidate: event.candidate, sdpMid: event.id, sdpMLineIndex: event.label }
-        if (current.remoteDescription) await current.addIceCandidate(candidate)
+        if (current.remoteDescription && current.signalingState !== 'have-local-offer') await current.addIceCandidate(candidate)
         else candidates.push(candidate)
       } else if (event.type === 'bye') this.stop()
     }).catch(error => {
@@ -34,15 +38,39 @@ export function WebRTC (connection) {
     })
   }
 
-  this.start = () => {
+  this.reconnect = sdp => {
     this.stop()
+    this.start()
+    const current = peer
+    messages = messages.then(async () => {
+      if (peer !== current) return
+      // Seed the new peer with the original media section order and IDs.
+      await current.setRemoteDescription({ type: 'offer', sdp })
+      await current.setLocalDescription(await current.createAnswer())
+      if (peer !== current) return
+      const offer = await current.createOffer({ iceRestart: true })
+      await current.setLocalDescription(offer)
+      if (peer !== current) return
+      connection.send(JSON.stringify({ webrtc_event: current.localDescription }))
+      sendLocalCandidates()
+    }).catch(error => {
+      if (peer === current) display.set('视频重新协商失败 · ' + error.message)
+    })
+  }
+
+  this.start = () => {
+    if (peer) return
     const current = new RTCPeerConnection()
     peer = current
     const outgoing = []
     let answerSent = false
-    const sendCandidate = candidate => connection.send(JSON.stringify({ webrtc_event: {
-      type: 'candidate', id: candidate.sdpMid, label: candidate.sdpMLineIndex, candidate: candidate.candidate
-    } }))
+    const sendCandidate = candidate => {
+      const sdp = current.localDescription?.sdp || ''
+      if (candidate.usernameFragment && !sdp.split(/\r?\n/).includes('a=ice-ufrag:' + candidate.usernameFragment)) return
+      connection.send(JSON.stringify({ webrtc_event: {
+        type: 'candidate', id: candidate.sdpMid, label: candidate.sdpMLineIndex, candidate: candidate.candidate
+      } }))
+    }
     current.addEventListener('icecandidate', ({ candidate }) => {
       if (!candidate || peer !== current) return
       if (answerSent) sendCandidate(candidate)

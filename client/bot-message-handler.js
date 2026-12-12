@@ -16,6 +16,8 @@ export function BotMessageHandler (connection) {
   const buttons = new Buttons(connection)
   const errDisplay = new ErrorDisplay()
 
+  this.reconnect = sdp => webRtc.reconnect(sdp)
+
   this.handle = (msg) => {
     const msgType = Object.keys(msg)[0]
     switch (msgType) {
